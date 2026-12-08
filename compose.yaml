@@ -1,0 +1,8 @@
+services:
+  site:
+    build: .
+    image: danmyers-net:latest
+    container_name: danmyers-net
+    ports:
+      - "8080:80"
+    restart: unless-stopped
