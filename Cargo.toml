@@ -15,7 +15,7 @@ glam = "0.34"
 version = "0.3"
 features = [
   "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Node",
-  "CssStyleDeclaration", "DomTokenList", "Location", "Performance",
+  "CssStyleDeclaration", "DomTokenList", "Location", "Performance", "Storage",
   "KeyboardEvent", "MouseEvent", "FocusEvent", "PointerEvent", "Event", "EventTarget",
   "WebGl2RenderingContext", "WebGlProgram", "WebGlShader", "WebGlBuffer",
   "WebGlUniformLocation", "WebGlVertexArrayObject", "WebGlTexture",

@@ -1,5 +1,6 @@
 //! danmyers.net: a single translucent, spinning cube menu in the spirit of a console boot screen.
-//! Drag to spin it, click (tap) a face to open that site. Arrow keys roll to a face, Enter opens it.
+//! Drag to spin it, click (tap) a labelled face to open its panel on this page.
+//! Arrow keys roll to a face, Enter opens it.
 
 mod audio;
 mod gl;
@@ -14,18 +15,45 @@ use web_sys::{
     WebGl2RenderingContext as GL, WebGlProgram, WebGlTexture, WebGlVertexArrayObject,
 };
 
-struct Site {
-    name: &'static str,
-    host: &'static str,
+/// Faces: 0 = top (+Y), 1 = right (+X), 2 = bottom (-Y), 3 = left (-X), 4 = front (+Z), 5 = back (-Z).
+/// A labelled face that opens an overlay panel (the `<section>` with this `id`) on the same page.
+struct Panel {
+    face: usize,
+    id: &'static str,
+    title: &'static str,
+    sub: &'static str,
 }
 
-/// Faces: 0 = top (+Y), 1 = right (+X), 2 = bottom (-Y), 3 = left (-X), 4 = front (+Z), 5 = back (-Z).
-const SITES: [Site; 4] = [
-    Site { name: "Meals", host: "meals.danmyers.net" },
-    Site { name: "Firefly", host: "firefly.proxmox.danmyers.net" },
-    Site { name: "Uptime", host: "uptime.proxmox.danmyers.net" },
-    Site { name: "MC", host: "mc.danmyers.net" },
+/// The faces with links; the rest are blank. The first is the default for Enter.
+const PANELS: [Panel; 5] = [
+    Panel { face: 4, id: "profile", title: "Profile", sub: "Dan Myers" },
+    Panel { face: 1, id: "resume", title: "Resume", sub: "Experience & skills" },
+    Panel { face: 3, id: "contact", title: "Contact", sub: "Get in touch" },
+    Panel { face: 0, id: "projects", title: "Projects", sub: "Things I've built" },
+    Panel { face: 2, id: "site", title: "This site", sub: "How it works" },
 ];
+
+/// The back face is the easter egg: clicking it cycles the scene through these color themes
+/// (name, hue rotation in degrees from the original violet).
+const SECRET_FACE: usize = 5;
+const THEMES: [(&str, f32); 6] = [
+    ("Violet", 0.0),
+    ("Ocean", -60.0),
+    ("Mint", -110.0),
+    ("Gold", 160.0),
+    ("Ember", 120.0),
+    ("Rose", 70.0),
+];
+const THEME_KEY: &str = "cube-theme";
+const TOAST_SECS: f64 = 2.6;
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok()?
+}
+
+fn panel_on(face: usize) -> Option<usize> {
+    PANELS.iter().position(|p| p.face == face)
+}
 const FACE_NORMALS: [Vec3; 6] = [Vec3::Y, Vec3::X, Vec3::NEG_Y, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z];
 
 /// Half the cube's edge length.
@@ -104,13 +132,13 @@ struct Renderer {
     bg: WebGlProgram,
     particles: WebGlProgram,
     cube: WebGlProgram,
-    label: WebGlProgram,
+    label_prog: WebGlProgram,
     quad_vao: WebGlVertexArrayObject,
     bg_vao: WebGlVertexArrayObject,
     particle_vao: WebGlVertexArrayObject,
     particle_count: i32,
-    /// One texture per face, in face order.
-    labels: Vec<WebGlTexture>,
+    /// (face, label texture) for each labelled face.
+    labels: Vec<(usize, WebGlTexture)>,
 }
 
 impl Renderer {
@@ -126,18 +154,17 @@ impl Renderer {
         }
         let (particle_vao, particle_count) = gl::vao(gl, &seeds, &[(0, 4)])?;
 
-        let mut labels = SITES
+        let mut labels = PANELS
             .iter()
-            .map(|s| text::label_texture(gl, doc, s.name, s.host))
-            .collect::<Result<Vec<_>, _>>()?;
-        labels.push(text::label_texture(gl, doc, "DM", "danmyers.net")?);
-        labels.push(text::label_texture(gl, doc, "DM", "danmyers.net")?);
+            .map(|p| Ok((p.face, text::label_texture(gl, doc, p.title, p.sub)?)))
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        labels.push((SECRET_FACE, text::label_texture(gl, doc, "?", "you found it")?));
 
         Ok(Self {
             bg: gl::program(gl, gl::BG_VS, gl::BG_FS)?,
             particles: gl::program(gl, gl::PARTICLE_VS, gl::PARTICLE_FS)?,
             cube: gl::program(gl, gl::BG_VS, gl::CUBE_FS)?,
-            label: gl::program(gl, gl::LABEL_VS, gl::LABEL_FS)?,
+            label_prog: gl::program(gl, gl::LABEL_VS, gl::LABEL_FS)?,
             quad_vao,
             bg_vao,
             particle_vao,
@@ -169,8 +196,19 @@ struct App {
     hover: Option<usize>,
     drag: Option<Drag>,
     face_glow: [f32; 6],
-    /// (site, seconds since confirm, already navigated)
-    opening: Option<(usize, f32, bool)>,
+    /// Zoom-in progress toward a panel, 0..=1.
+    open_t: f32,
+    /// The panel being zoomed into or shown; `None` while zooming back out.
+    opening: Option<usize>,
+    /// The panel's overlay is showing.
+    shown: bool,
+    /// (section, close button) per panel.
+    panels: Vec<(HtmlElement, HtmlElement)>,
+    /// Current color theme (index into `THEMES`) and the hue being eased toward it, in radians.
+    theme: usize,
+    hue: f32,
+    toast: HtmlElement,
+    toast_until: f64,
     time: f64,
     last_input: f64,
     /// Inverse view-projection of the last frame, for picking.
@@ -193,18 +231,45 @@ impl App {
         self.audio.blip();
     }
 
-    fn open(&mut self, site: usize) {
+    /// Zoom into a panel's face, then show its overlay.
+    fn open(&mut self, panel: usize) {
         if self.opening.is_some() {
             return;
         }
-        self.snap = Some(site);
-        self.opening = Some((site, 0.0, false));
+        self.touch();
+        self.snap = Some(PANELS[panel].face);
+        self.opening = Some(panel);
         self.audio.confirm();
         let _ = self.body.class_list().add_1("leaving");
     }
 
-    fn reset_opening(&mut self) {
-        self.opening = None;
+    fn show(&mut self, panel: usize) {
+        self.shown = true;
+        let (section, close) = &self.panels[panel];
+        section.set_hidden(false);
+        let _ = close.focus();
+    }
+
+    /// The easter egg: switch to the next color theme and say so.
+    fn next_theme(&mut self) {
+        self.touch();
+        self.snap = Some(SECRET_FACE);
+        self.theme = (self.theme + 1) % THEMES.len();
+        if let Some(s) = storage() {
+            let _ = s.set_item(THEME_KEY, &self.theme.to_string());
+        }
+        self.audio.confirm();
+        self.toast.set_text_content(Some(&format!("You found the secret side \u{b7} {} theme", THEMES[self.theme].0)));
+        let _ = self.toast.class_list().add_1("show");
+        self.toast_until = self.time + TOAST_SECS;
+    }
+
+    /// Hide the open panel and zoom back out to the cube.
+    fn close(&mut self) {
+        let Some(panel) = self.opening.take() else { return };
+        self.touch();
+        self.shown = false;
+        self.panels[panel].0.set_hidden(true);
         let _ = self.body.class_list().remove_1("leaving");
     }
 
@@ -246,7 +311,7 @@ impl App {
     fn update_cursor(&self) {
         let cursor = if self.drag.as_ref().is_some_and(|d| d.travel > CLICK_SLOP) {
             "grabbing"
-        } else if self.hover.is_some_and(|f| f < SITES.len()) {
+        } else if self.hover.is_some_and(|f| f == SECRET_FACE || panel_on(f).is_some()) {
             "pointer"
         } else if self.hover.is_some() {
             "grab"
@@ -257,11 +322,20 @@ impl App {
     }
 
     fn update(&mut self, dt: f32) {
-        if let Some((i, t, navigated)) = &mut self.opening {
-            *t += dt;
-            if *t >= OPEN_SECS && !*navigated {
-                *navigated = true;
-                let _ = web_sys::window().unwrap().location().set_href(&format!("https://{}", SITES[*i].host));
+        // Ease the hue toward the theme's, the short way round.
+        let target = THEMES[self.theme].1.to_radians();
+        let d = (target - self.hue + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        self.hue += d * (1.0 - (-dt * 4.0).exp());
+        if self.toast_until > 0.0 && self.time > self.toast_until {
+            self.toast_until = 0.0;
+            let _ = self.toast.class_list().remove_1("show");
+        }
+
+        let step = dt / OPEN_SECS;
+        self.open_t = (self.open_t + if self.opening.is_some() { step } else { -step }).clamp(0.0, 1.0);
+        if let Some(panel) = self.opening {
+            if self.open_t >= 1.0 && !self.shown {
+                self.show(panel);
             }
         } else if self.snap.is_some() && self.drag.is_none() && self.time - self.last_input > IDLE_SECS {
             // Left alone for a while: let go and drift back into the idle spin.
@@ -318,7 +392,7 @@ impl App {
         let vp = perspective(38f32.to_radians(), aspect, 0.1, 100.0) * Mat4::from_translation(-eye);
         self.inv_vp = vp.inverse();
 
-        let open_t = self.opening.map(|o| ease_in_out(o.1 / OPEN_SECS)).unwrap_or(0.0);
+        let open_t = ease_in_out(self.open_t);
         let breathe = 1.0 + 0.015 * (t * 1.4).sin();
         self.scale = breathe * (1.0 + 1.4 * open_t);
         let model = Mat4::from_scale(Vec3::splat(self.scale)) * Mat4::from_quat(self.orient);
@@ -334,6 +408,7 @@ impl App {
         gl.use_program(Some(&r.bg));
         gl.uniform1f(gl.get_uniform_location(&r.bg, "u_aspect").as_ref(), aspect);
         gl.uniform1f(gl.get_uniform_location(&r.bg, "u_time").as_ref(), t);
+        gl.uniform1f(gl.get_uniform_location(&r.bg, "u_hue").as_ref(), self.hue);
         gl.bind_vertex_array(Some(&r.bg_vao));
         gl.draw_arrays(GL::TRIANGLES, 0, 3);
 
@@ -343,6 +418,7 @@ impl App {
         gl.use_program(Some(&r.particles));
         gl.uniform_matrix4fv_with_f32_array(gl.get_uniform_location(&r.particles, "u_vp").as_ref(), false, &vp.to_cols_array());
         gl.uniform1f(gl.get_uniform_location(&r.particles, "u_time").as_ref(), t);
+        gl.uniform1f(gl.get_uniform_location(&r.particles, "u_hue").as_ref(), self.hue);
         gl.uniform1f(gl.get_uniform_location(&r.particles, "u_px").as_ref(), h as f32 * 0.012);
         gl.bind_vertex_array(Some(&r.particle_vao));
         gl.draw_arrays(GL::POINTS, 0, r.particle_count);
@@ -365,23 +441,25 @@ impl App {
         gl.uniform3f(u("u_glow_pos").as_ref(), g[1], g[0], g[4]);
         gl.uniform3f(u("u_glow_neg").as_ref(), g[3], g[2], g[5]);
         gl.uniform1f(u("u_time").as_ref(), t);
+        gl.uniform1f(u("u_hue").as_ref(), self.hue);
         gl.bind_vertex_array(Some(&r.bg_vao));
         gl.draw_arrays(GL::TRIANGLES, 0, 3);
         gl.enable(GL::CULL_FACE);
         gl.cull_face(GL::BACK);
 
-        // Face labels (ones facing away are culled).
+        // Labels on the panel faces (ones facing away are skipped).
         gl.blend_func(GL::ONE, GL::ONE_MINUS_SRC_ALPHA);
-        gl.use_program(Some(&r.label));
-        let u_mvp = gl.get_uniform_location(&r.label, "u_mvp");
-        let u_alpha = gl.get_uniform_location(&r.label, "u_alpha");
-        gl.uniform1i(gl.get_uniform_location(&r.label, "u_tex").as_ref(), 0);
+        gl.use_program(Some(&r.label_prog));
+        let u_mvp = gl.get_uniform_location(&r.label_prog, "u_mvp");
+        let u_alpha = gl.get_uniform_location(&r.label_prog, "u_alpha");
+        gl.uniform1i(gl.get_uniform_location(&r.label_prog, "u_tex").as_ref(), 0);
+        gl.uniform1f(gl.get_uniform_location(&r.label_prog, "u_hue").as_ref(), self.hue);
         gl.active_texture(GL::TEXTURE0);
         gl.bind_vertex_array(Some(&r.quad_vao));
-        for (face, tex) in r.labels.iter().enumerate() {
+        for &(face, ref tex) in &r.labels {
             let n = self.orient * FACE_NORMALS[face];
             if n.dot(eye - self.scale * EXTENT * n) <= 0.0 {
-                continue; // facing away
+                continue;
             }
             let center = n * (EXTENT + 0.01) * self.scale;
             let up = label_up(n, center, eye, &vp);
@@ -395,20 +473,6 @@ impl App {
             gl.draw_arrays(GL::TRIANGLES, 0, 6);
         }
     }
-}
-
-/// Visually hidden links, so keyboard and screen-reader users can still reach every site.
-fn build_links(doc: &Document, root: &HtmlElement) -> Result<Vec<HtmlElement>, JsValue> {
-    SITES
-        .iter()
-        .map(|s| {
-            let a: HtmlElement = doc.create_element("a")?.dyn_into()?;
-            a.set_attribute("href", &format!("https://{}", s.host))?;
-            a.set_text_content(Some(&format!("{} ({})", s.name, s.host)));
-            root.append_child(&a)?;
-            Ok(a)
-        })
-        .collect()
 }
 
 fn listen<E: JsCast>(target: &web_sys::EventTarget, kind: &str, mut f: impl FnMut(E) + 'static) -> Result<(), JsValue> {
@@ -425,7 +489,18 @@ pub fn start() -> Result<(), JsValue> {
     let body = doc.body().ok_or("no body")?;
 
     let canvas: HtmlCanvasElement = doc.get_element_by_id("gl").ok_or("missing #gl canvas")?.dyn_into()?;
-    let nav: HtmlElement = doc.get_element_by_id("links").ok_or("missing #links")?.dyn_into()?;
+    // Per panel: its visually hidden link, its overlay section, and the section's close button.
+    let mut links = Vec::new();
+    let mut panels = Vec::new();
+    for p in &PANELS {
+        let el = |id: String| -> Result<HtmlElement, JsValue> {
+            Ok(doc.get_element_by_id(&id).ok_or(format!("missing #{id}"))?.dyn_into()?)
+        };
+        let section = el(p.id.to_string())?;
+        let close: HtmlElement = section.query_selector(".close")?.ok_or(format!("missing #{} .close", p.id))?.dyn_into()?;
+        links.push(el(format!("{}-link", p.id))?);
+        panels.push((section, close));
+    }
 
     let opts = js_sys::Object::new();
     js_sys::Reflect::set(&opts, &"antialias".into(), &true.into())?;
@@ -436,7 +511,12 @@ pub fn start() -> Result<(), JsValue> {
         .dyn_into()?;
 
     let r = Renderer::new(&gl, &doc)?;
-    let links = build_links(&doc, &nav)?;
+    let toast: HtmlElement = doc.get_element_by_id("toast").ok_or("missing #toast")?.dyn_into()?;
+    let theme = storage()
+        .and_then(|s| s.get_item(THEME_KEY).ok().flatten())
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&i| i < THEMES.len())
+        .unwrap_or(0);
 
     let app = Rc::new(RefCell::new(App {
         canvas: canvas.clone(),
@@ -450,7 +530,14 @@ pub fn start() -> Result<(), JsValue> {
         hover: None,
         drag: None,
         face_glow: [0.0; 6],
+        open_t: 0.0,
         opening: None,
+        shown: false,
+        panels: panels.clone(),
+        theme,
+        hue: THEMES[theme].1.to_radians(),
+        toast,
+        toast_until: 0.0,
         time: 0.0,
         last_input: 0.0,
         inv_vp: Mat4::IDENTITY,
@@ -518,10 +605,12 @@ pub fn start() -> Result<(), JsValue> {
             }
             if drag.travel <= CLICK_SLOP {
                 a.spin = Vec3::ZERO;
-                match a.pick(x, y) {
-                    Some(face) if face < SITES.len() => a.open(face),
-                    Some(face) => a.snap_to(face),
-                    None => {}
+                if let Some(face) = a.pick(x, y) {
+                    match panel_on(face) {
+                        Some(panel) => a.open(panel),
+                        None if face == SECRET_FACE => a.next_theme(),
+                        None => a.snap_to(face),
+                    }
                 }
             }
             a.hover = if e.pointer_type() == "mouse" { a.pick(x, y) } else { None };
@@ -547,7 +636,7 @@ pub fn start() -> Result<(), JsValue> {
         })?;
     }
 
-    // Keyboard: arrows roll to a face, Enter opens it.
+    // Keyboard: arrows roll to a face, Enter opens it, Escape closes the open panel.
     {
         let app = app.clone();
         listen(&window, "keydown", move |e: KeyboardEvent| {
@@ -555,6 +644,14 @@ pub fn start() -> Result<(), JsValue> {
                 return;
             }
             let mut a = app.borrow_mut();
+            if a.opening.is_some() {
+                // Leave other keys alone so the overlay's own controls work.
+                if e.key() == "Escape" {
+                    e.prevent_default();
+                    a.close();
+                }
+                return;
+            }
             let face = match e.key().as_str() {
                 "ArrowUp" | "w" | "W" => 0,
                 "ArrowRight" | "d" | "D" => 1,
@@ -564,8 +661,12 @@ pub fn start() -> Result<(), JsValue> {
                     e.prevent_default();
                     a.audio.wake();
                     match a.snap {
-                        Some(f) if f < SITES.len() => a.open(f),
-                        _ => a.snap_to(0),
+                        Some(SECRET_FACE) => a.next_theme(),
+                        Some(f) => match panel_on(f) {
+                            Some(panel) => a.open(panel),
+                            None => a.snap_to(PANELS[0].face),
+                        },
+                        None => a.snap_to(PANELS[0].face),
                     }
                     return;
                 }
@@ -582,16 +683,36 @@ pub fn start() -> Result<(), JsValue> {
         })?;
     }
 
-    // Tabbing onto a hidden link rolls the cube to that face.
-    for (i, el) in links.iter().enumerate() {
-        let app = app.clone();
-        listen(el, "focus", move |_: web_sys::FocusEvent| app.borrow_mut().snap_to(i))?;
-    }
-
-    // Coming back via the back button restores the page from cache mid-transition.
-    {
-        let app = app.clone();
-        listen(&window, "pageshow", move |_: web_sys::Event| app.borrow_mut().reset_opening())?;
+    for (i, (link, (section, close))) in links.iter().zip(&panels).enumerate() {
+        // Tabbing onto a panel's hidden link rolls the cube to its face;
+        // activating it opens the panel without leaving the page.
+        {
+            let app = app.clone();
+            listen(link, "focus", move |_: web_sys::FocusEvent| app.borrow_mut().snap_to(PANELS[i].face))?;
+        }
+        {
+            let app = app.clone();
+            listen(link, "click", move |e: web_sys::MouseEvent| {
+                e.prevent_default();
+                let mut a = app.borrow_mut();
+                a.audio.wake();
+                a.open(i);
+            })?;
+        }
+        // Closing: the close button, or a click on the backdrop around the card.
+        {
+            let app = app.clone();
+            listen(close, "click", move |_: web_sys::MouseEvent| app.borrow_mut().close())?;
+        }
+        {
+            let app = app.clone();
+            let backdrop = JsValue::from(section.clone());
+            listen(section, "click", move |e: web_sys::MouseEvent| {
+                if e.target().is_some_and(|t| JsValue::from(t) == backdrop) {
+                    app.borrow_mut().close();
+                }
+            })?;
+        }
     }
 
     // Animation loop.

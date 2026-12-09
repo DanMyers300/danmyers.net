@@ -61,6 +61,13 @@ precision highp float;
 in vec2 v_uv;
 uniform float u_aspect;
 uniform float u_time;
+uniform float u_hue;
+// Rotate a color's hue by u_hue radians (rotation about the grey axis); the easter-egg themes.
+vec3 hue(vec3 c) {
+  const vec3 k = vec3(0.57735);
+  float ca = cos(u_hue);
+  return c * ca + cross(k, c) * sin(u_hue) + k * dot(k, c) * (1.0 - ca);
+}
 out vec4 o;
 void main(){
   vec2 p = (v_uv - 0.5) * vec2(u_aspect, 1.0);
@@ -69,7 +76,7 @@ void main(){
   c += 0.025 * vec3(0.55, 0.45, 1.0) * sin(v_uv.y * 4.0 + v_uv.x * 1.5 + u_time * 0.25);
   float floor_glow = exp(-pow((v_uv.y - 0.18) * 6.0, 2.0)) * (1.0 - smoothstep(0.0, 0.8, abs(p.x)));
   c += floor_glow * vec3(0.10, 0.07, 0.25);
-  o = vec4(c, 1.0);
+  o = vec4(hue(c), 1.0);
 }
 "#;
 
@@ -92,10 +99,17 @@ void main(){
 pub const PARTICLE_FS: &str = r#"#version 300 es
 precision highp float;
 in float v_a;
+uniform float u_hue;
+// Rotate a color's hue by u_hue radians (rotation about the grey axis); the easter-egg themes.
+vec3 hue(vec3 c) {
+  const vec3 k = vec3(0.57735);
+  float ca = cos(u_hue);
+  return c * ca + cross(k, c) * sin(u_hue) + k * dot(k, c) * (1.0 - ca);
+}
 out vec4 o;
 void main(){
   float d = length(gl_PointCoord - 0.5);
-  o = vec4(0.72, 0.66, 1.0, smoothstep(0.5, 0.0, d) * v_a);
+  o = vec4(hue(vec3(0.72, 0.66, 1.0)), smoothstep(0.5, 0.0, d) * v_a);
 }
 "#;
 
@@ -113,6 +127,13 @@ uniform vec3 u_view_up;     // camera up, in cube space (for the top sheen)
 uniform vec3 u_glow_pos;    // glow of the +X, +Y, +Z faces
 uniform vec3 u_glow_neg;    // glow of the -X, -Y, -Z faces
 uniform float u_time;
+uniform float u_hue;
+// Rotate a color's hue by u_hue radians (rotation about the grey axis); the easter-egg themes.
+vec3 hue(vec3 c) {
+  const vec3 k = vec3(0.57735);
+  float ca = cos(u_hue);
+  return c * ca + cross(k, c) * sin(u_hue) + k * dot(k, c) * (1.0 - ca);
+}
 out vec4 o;
 
 float sdf(vec3 p) {
@@ -164,7 +185,7 @@ void main() {
   float halo = exp(-max(min_d, 0.0) * 4.5) * 0.30;
   if (!hit) {
     float edge = 1.0 - smoothstep(0.0, px, min_d);
-    o = vec4(vec3(0.50, 0.40, 1.0), max(halo, edge * 0.6));
+    o = vec4(hue(vec3(0.50, 0.40, 1.0)), max(halo, edge * 0.6));
     return;
   }
 
@@ -207,7 +228,7 @@ void main() {
   col += g * vec3(0.22, 0.17, 0.50) * (0.6 + 0.4 * ndv);
 
   float alpha = clamp(0.60 + 0.30 * absorb + 0.25 * fres + 0.4 * spec + 0.1 * g, 0.0, 1.0);
-  o = vec4(col, alpha);
+  o = vec4(hue(col), alpha);
 }
 "#;
 
@@ -224,6 +245,13 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform float u_alpha;
+uniform float u_hue;
+// Rotate a color's hue by u_hue radians (rotation about the grey axis); the easter-egg themes.
+vec3 hue(vec3 c) {
+  const vec3 k = vec3(0.57735);
+  float ca = cos(u_hue);
+  return c * ca + cross(k, c) * sin(u_hue) + k * dot(k, c) * (1.0 - ca);
+}
 out vec4 o;
-void main(){ o = texture(u_tex, v_uv) * u_alpha; }
+void main(){ vec4 t = texture(u_tex, v_uv) * u_alpha; o = vec4(max(hue(t.rgb), 0.0), t.a); }
 "#;
